@@ -4,6 +4,8 @@
 
 # Bashtest
 
+#
+
 
 printUsage() {
    cat << EOF
@@ -15,7 +17,8 @@ SYNOPSIS
 
 DESCRIPTION
    A functional clone of the Python library Pytest, for Bash. Meant to be used
-   with Bashtest scripts to conduct unit testing of Bash scripts or functions.
+   as a testrunner for purpose-made Bashtest scripts to conduct unit testing of
+   general Bash scripts or functions.
 
    Files and/or directories can be passed as arguments. Files will be treated as
    Bashtest scripts directly, and directories will be recursively searched for
@@ -29,13 +32,13 @@ DESCRIPTION
 OPTIONS
    -d, --debug
       Run in debug mode.
-   
+
    -t, --test <test_function...>
       Run only the specified tests, for all Bashtest scripts being processed.
       Most useful to single out a failing test in combination with debug mode.
       Multiple tests can be specified by separating them with commas, and NO
       spaces. e.g., [test_one,test_two,test_three...]
-   
+
    -h, --help
       This help message.
 
@@ -52,26 +55,48 @@ EOF
 
 # $1=message
 error() {
+   local callingFunction=($(caller 0))
+   callingFunction=${callingFunction[1]}
+
    echo >&2
-   echo "<ERROR> $1" >&2
+   echo "<ERROR> $callingFunction: $1" >&2
    exit 1
 }
 
 
-warn() { echo "[WARNING] $1" >&2; }
+warn() {
+   local callingFunction=($(caller 0))
+   callingFunction=${callingFunction[1]}
+   echo "[WARNING] $callingFunction: $1" >&2
+}
 
 
-# $1=message parts
+# $1,$2,...=message parts
+#
+# If $1 is '-n', don't include the calling function in the debug output.
 debug() {
-   local -a messageParts=("$@")
-
    $DEBUG || return
+
+   local NO_CALLER=false
+   if [ "$1" == "-n" ]; then
+      NO_CALLER=true
+      shift 1
+   fi
+
+   local -a messageParts=("$@")
    [ "${#messageParts[@]}" -gt 0 ] && [ -n "$messageParts" ] || return
 
-   local part
+   local callingFunction=($(caller 0))
+   callingFunction=${callingFunction[1]}
 
    echo >&2
-   echo -en "[DEBUG]: ${messageParts[0]}" >&2
+   if $NO_CALLER; then
+      echo -en "[DEBUG] ${messageParts[0]}" >&2
+   else
+      echo -en "[DEBUG] $callingFunction: ${messageParts[0]}" >&2
+   fi
+
+   local part
    for part in "${messageParts[@]:1}"; do
       echo -en " \"$part\"" >&2
    done
@@ -83,7 +108,7 @@ debug() {
 isTestFile() {
    local file="$1"
 
-   [ -z "$file" ] && return 1
+   [ -n "$file" ] || return
 
    file="${file##*/}"
    echo "$file" | grep -q -E "^test.*\.sh$"
@@ -91,36 +116,49 @@ isTestFile() {
 
 
 __assert_is_command__() {
+   if [ -z "$1" ]; then
+      echo 1
+      return
+   fi
+
    local ignoredCommands=(test shift)
    local illegalCommands=(eval exec)
-   
-   isInArray "$1" ignoredCommands && echo 1 && return
-   isInArray "$1" illegalCommands && error "Illegal command found: $command"
 
-   command -v "$1" &> /dev/null; echo $?
+   if insidearray "$1" ignoredCommands; then
+      debug "Ignored command: $1"
+      echo 1 
+      return
+   fi
+
+   insidearray "$1" illegalCommands && error "Illegal command found: $command"
+
+   if command -v "$1" &> /dev/null; then
+      debug "Command recognized: $1"
+      echo 0
+   else
+      debug "Command not recognized: $1"
+      echo 1
+   fi
 }
 
 
 __assert_simple_traceback__() {
    # Start at 2 to skip the calls to traceback() and assert().
-   local message="$1"
+   local assertion="$1"
    local index=2
    local indent="   "
-   local prefix line report
+   local report=($(caller $index))
 
-   report=($(caller $index))
    echo
    echo "(${report[1]}) -> ${report[2]} @ ${report[0]}"
    echo
-   echo "${indent}Assertion: \"$message\""
+   echo "${indent}Assertion: \"$assertion\""
 }
 
 
-# $1=message (optional)
 __assert_failure__() {
-   local message="${1:-"${args[*]}"}"
-   # [ -n "$1" ] && message="$1"
-   __assert_simple_traceback__ "$message"
+   local assertion="${ARGS[*]}"
+   __assert_simple_traceback__ "$assertion"
 
    [ "${0##*/}" = "bash" ] && return 1  # Running in the terminal.
    exit 1
@@ -129,9 +167,7 @@ __assert_failure__() {
 
 # $1=expression or command
 assert() {
-   local args=("$@")
-   local firstArg="$1"
-
+   local ARGS=("$@")
 
    if [ -z "$1" ]; then
       __assert_failure__
@@ -142,28 +178,28 @@ assert() {
 
    # '!' registers as a command, so account for that.
    local runCommand
-   if [ "$firstArg" = '!' ]; then
+   if [ "$1" = '!' ]; then
       runCommand=$(__assert_is_command__ "$2")
    else
-      runCommand=$(__assert_is_command__ "$firstArg")
+      runCommand=$(__assert_is_command__ "$1")
    fi
 
-   if [ $runCommand -eq 0 ]; then
+   if [ "$runCommand" -eq 0 ]; then
       local output status
 
-      debug "Running command:" "${args[@]}"
+      debug "Running command:" "${ARGS[@]}"
 
       # Redirect all stdout to stderr, which is only displayed in debug mode.
-      if [ "$firstArg" = '!' ]; then
-         output=$(! "${args[@]:1}" >&2)
+      if [ "$1" = '!' ]; then
+         output=$(! "${ARGS[@]:1}" >&2)
          status=$?
       else
-         output=$("${args[@]}" >&2)
+         output=$("${ARGS[@]}" >&2)
          status=$?
       fi
 
-      debug "\n$output"
-      
+      debug "$output"
+
       if [ $status -eq 0 ]; then
          debug "Command assertion result: succeess"
          return 0
@@ -175,30 +211,10 @@ assert() {
    fi
 
    # Handle expressions.
-   
-   debug "Evaluating expression:" "${args[@]}"
 
-   # "-n" Doesn't care if it's missing an argument, but I do.
-   while [ $# -gt 0 ]; do
-      case "$1" in
-         !)
-            shift 1
-            ;;
-         -n)
-            if [ -z "$2" ]; then
-               __assert_failure__
-               return 1
-            fi
-            ;;
-         *)
-            break
-            ;;
-      esac
+   debug "Evaluating expression:" "${ARGS[@]}"
 
-      break
-   done
-
-   if [ "${args[@]}" ]; then
+   if [ "${ARGS[@]}" ]; then
       debug "Expression evaluated: true"
       return 0
    else
@@ -212,34 +228,34 @@ assert() {
 # $1=array
 printarray() {
    if [ -z "$1" ]; then
-      warn "printarray: No array passed"
+      warn "No array passed"
       return 1
    fi
 
-   local -n array="$1"
+   local -n _printArray="$1"
 
    echo "Contents of array: $1"
    # The ! prints the index as it iterates through.
-   for i in "${!array[@]}"; do
-      echo "$i: ${array[$i]}"
+   for i in "${!_printArray[@]}"; do
+      echo "$i: ${_printArray[$i]}"
    done
 }
 
 
 # $1=value; $2=array
-isInArray() {
+insidearray() {
    if [ -z "$1" ]; then
-      error "isInArray: missing value"
+      error "missing value"
    fi
 
    if [ -z "$2" ]; then
-      error "isInArray: missing array"
+      error "missing array"
    fi
 
    local value="$1"
-   local -n array="$2"
+   local -n _insideArray="$2"
 
-   for element in "${array[@]}"; do
+   for element in "${_insideArray[@]}"; do
       [ "$element" = "$value" ] && return 0
    done
 
@@ -249,59 +265,75 @@ isInArray() {
 
 # $1=array
 arraysize() {
-   local -n array="$1"
+   local -n _sizeArray="$1"
    [ -z "$1" ] && echo -1 && return
-   echo ${#array[@]}
+   echo ${#_sizeArray[@]}
+}
+
+
+returnarray() {
+   local -n _returnArray=$1
+   [ "${#_returnArray[@]}" -gt 0 ] || return
+   printf "%s\n" "${_returnArray[@]}"
 }
 
 
 # $1=array
 arrayfilled() {
-   local -n array="$1"
+   local -n _filledArray="$1"
    [ -n "$1" ] || return
-   [ ${#array[@]} -gt 0 ]
+   [ ${#_filledArray[@]} -gt 0 ]
 }
 
 
-# $1=array to remove; $2=array to filter
+# $1=array of elements to remove; $2=array to filter
 #
 # Filters any values in array 1 ($1) from array 2 ($2) and returns the resulting
 # array. Used to isolate test functions that are sourced from individual test
 # files from any existing functions that accidentally match.
 getFilteredArray() {
-   local -n removedArray="$1"
-   local -n filteredArray="$2"
-   local i j
-   
-   debug "Filtering array of size $(arraysize removedArray) from array of size \
-$(arraysize filteredArray)"
-
-   [ -n "$filteredArray" ] || return
-
-   # Return the filter array if there is no remove array.
-   if ! arrayfilled removedArray; then
-      arrayfilled filteredArray && printf "%s\n" "${filteredArray[@]}"
-      return
+   if [ -z "$1" ]; then
+      warn "missing array of elements to remove"
+      return 1
    fi
    
-   local results=("${filteredArray[@]}")  # Copy so original isn't mutated.
+   if [ -z "$2" ]; then
+      warn "missing array to filter"
+      return 1
+   fi
 
-   for i in "${!removedArray[@]}"; do
-      for j in "${!results[@]}"; do
+   local -n _elementsToRemove="$1"
+   local -n _filteredArray="$2"
+   local i j
 
-         if [ "${removedArray[$i]}" = "${results[$j]}" ]; then
-            unset -v results[$j]
-            break
+   debug "Removing $(arraysize _elementsToRemove) elements \
+from array of size $(arraysize _filteredArray)"
+
+   # Return the filtered array if there are no elements to remove.
+   if ! arrayfilled _elementsToRemove; then
+      returnarray _filteredArray
+      return
+   fi
+
+   local _resultsArray=("${_filteredArray[@]}")  # Copy, don't mutate original.
+
+   for i in "${!_elementsToRemove[@]}"; do
+      for j in "${!_resultsArray[@]}"; do
+
+         if [ "${_elementsToRemove[$i]}" = "${_resultsArray[$j]}" ]; then
+            unset -v _resultsArray[$j]
+            break  # only the inner loop
          fi
       done
    done
 
-   arrayfilled results && printf "%s\n" "${results[@]}"
+   returnarray _resultsArray
 }
 
 
 cleanupTests() {
-   debug "Removing $(arraysize GATHERED_TESTS) test(s) from environment"
+   debug "Removing $(arraysize GATHERED_TESTS) test(s) from \
+environment"
    arrayfilled GATHERED_TESTS || return
 
    local oneTest
@@ -318,10 +350,10 @@ cleanupTests() {
 # step-by-step feedback.
 runTests() {
    local file="$1"
-   local -a tracebacks
+   local -a tracebacks  # only from failed tests
    local resultsLine  # "..F..."
-   local output
-   local status
+   local output  # any terminal output from failed tests
+   local status  # exit status of test
 
    arrayfilled GATHERED_TESTS || return
 
@@ -332,15 +364,15 @@ runTests() {
    set --
    . "$file"
    set -- "${SAVED_ARGS[@]}"
-   
-   local oneTest 
+
+   local oneTest
    for oneTest in "${GATHERED_TESTS[@]}"; do
 
       local startMessage="========== Starting ($oneTest) =========="
       local  failMessage="---------- Failed ($oneTest) ----------"
       local    okMessage="[[[[[[[[[[ Passed ($oneTest) ]]]]]]]]]]"
 
-      debug "$startMessage"
+      debug -n "$startMessage"
 
       if ! command -v "$oneTest" &> /dev/null; then
          SUCCESS=false
@@ -353,22 +385,22 @@ runTests() {
          continue
       fi
 
-      if debug; then
+      # Run in subshell so an exit won't stop bashtest from finishing.
+      if $DEBUG; then
          output=$($oneTest)
       else
          output=$($oneTest 2> /dev/null)
       fi
       status=$?
 
-      # Show any output from tests.
-      debug "\n$output"
+      debug "$output"
 
       if [ $status = 0 ]; then
-         debug "$okMessage"
+         debug -n "$okMessage"
          resultsLine+="."
       else
          SUCCESS=false
-         debug "$failMessage"
+         debug -n "$failMessage"
          resultsLine+="F"
          tracebacks+=("$output")
       fi
@@ -377,9 +409,9 @@ runTests() {
    debug "Finished tests for file: $file"
 
    TEST_RESULTS+=("$file $resultsLine")
-   
+
    # Only display tracebacks if there are elements and we're not debugging.
-   arrayfilled tracebacks && ! debug && printf "%s\n" "${tracebacks[@]}"
+   ! $DEBUG && returnarray tracebacks
 }
 
 
@@ -398,20 +430,20 @@ getTests() {
    # criteria.
    readarray -t existingTests < <(_findTests)
 
-   debug "$(arraysize existingTests) function(s) matching test naming \
-convention in current environment will be excluded"
+   debug "$(arraysize existingTests) function(s) matching test \
+naming convention in current environment will be excluded"
    if arrayfilled existingTests; then
       debug "Functions matching before file source:"
       debug "$(printarray existingTests)"
    fi
 
    if [ -z "$file" ]; then
-      arrayfilled existingTests && printf "%s\n" "${existingTests[@]}"
+      returnarray existingTests
       return
    fi
 
    [ -f "$file" ] || return
-   
+
    # Preserve current positional arguments, then remove them, otherwise sourcing
    # a file will pass those arguments along.
    debug "Sourcing file to gather tests: $file"
@@ -427,8 +459,6 @@ convention in current environment will be excluded"
    if [ "$testsGathered" -eq 0 ]; then
       return
    fi
-
-   debug "Functions matching after file source:"
    debug "$(printarray newTests)"
 
    readarray -t filteredTests < <(getFilteredArray existingTests newTests)
@@ -436,22 +466,23 @@ convention in current environment will be excluded"
 
    # Check if we're only supposed to run specific test(s) and discard any that
    # don't match if so.
-   if [ "${#EXCLUSIVE_TESTS[@]}" -gt 0 ]; then
+   if [ ${#EXCLUSIVE_TESTS[@]} -gt 0 ]; then
       debug "Running exclusive tests"
 
       local index
       for index in "${!filteredTests[@]}"; do
-         if ! isInArray "${filteredTests[$index]}" EXCLUSIVE_TESTS; then
+         if ! insidearray "${filteredTests[$index]}" EXCLUSIVE_TESTS; then
             debug "Discarding test: ${filteredTests[$index]}"
             unset -v filteredTests[$index]
          fi
       done
-      debug "Reduced to $(arraysize filteredTests) test(s)."
+      debug "Reduced to $(arraysize filteredTests) test(s)"
    fi
 
    if arrayfilled filteredTests; then
       debug "$(printarray filteredTests)"
-      printf "%s\n" "${filteredTests[@]}"
+      returnarray filteredTests
+      return
    fi
 }
 
@@ -472,7 +503,7 @@ getTestFiles() {
 # Specifies that we want to run ONLY these tests and ignore any others found in
 # files.
 parseExclusiveTests() {
-   local args
+   local args=$1
    local IFS=","
    for test in "${args[@]}"; do
       EXCLUSIVE_TESTS+=($test)
@@ -483,15 +514,16 @@ parseExclusiveTests() {
 
 
 main() {
-   local args=("$@")
-   [ "${#args[@]}" -lt 1 ] && printUsage && error "main: missing arguments"
+   [ $# -lt 1 ] && printUsage && error "missing arguments"
 
+   local STARTED=  # For detecting when to print "tests started" message.
+   local SUCCESS=true # Detects if any tests fail for final exit status.
    local -a testFiles
-   local arg file tests
 
    trap cleanupTests EXIT
 
-   for arg in "${args[@]}"; do
+   local arg
+   for arg in "$@"; do
 
       if [ ! -e "$arg" ]; then
          warn "Not a real file/directory: $arg"
@@ -502,6 +534,7 @@ main() {
       if [ -f "$arg" ]; then
          testFiles=("$arg")
       elif [ -d "$arg" ]; then
+         # See Note #1 regarding readarray usage
          debug "Collecting Bashtest files from: $arg"
          readarray -t testFiles < <(getTestFiles "$arg")
          debug "Collected $(arraysize testFiles) Bashtest file(s)"
@@ -515,6 +548,7 @@ main() {
       # For each collected file: validate file, collect tests, then run tests.
       # This isolates each test file in case any files happen to share function
       # names.
+      local file
       for file in "${testFiles[@]}"; do
 
          # Simple file validation.
@@ -527,7 +561,8 @@ main() {
          debug "Collecting tests from file: $file"
 
          readarray -t GATHERED_TESTS < <(getTests "$file")
-         debug "Received $(arraysize GATHERED_TESTS) test(s) from file: $file"
+         debug "Gathered $(arraysize GATHERED_TESTS) test(s) from \
+file: $file"
 
          if ! arrayfilled GATHERED_TESTS; then
             warn "Contained no tests: $file"
@@ -568,13 +603,11 @@ processOptions() {
 
    # Removed from global scope and placed here, because they're still global as
    # far as all the other functions are concerned.
-   
-   declare -a TEST_RESULTS
-   declare -a GATHERED_TESTS  # Tests about to be run.
-   declare -a EXCLUSIVE_TESTS  # If we want to run ONLY specific tests.
-   declare STARTED  # For detecting when to print "tests started" message.
-   SUCCESS=true # Detects if any tests fail for final exit status.
-   DEBUG=false
+
+   local -a TEST_RESULTS
+   local -a GATHERED_TESTS  # Tests about to be run.
+   local -a EXCLUSIVE_TESTS  # If we want to run ONLY specific tests.
+   local DEBUG=false
 
    while [ $# -gt 0 ]; do
       case "$1" in
